@@ -1,0 +1,5 @@
+PySide6-Essentials>=6.8.2,<7
+requests[socks]>=2.32.3,<3
+paramiko>=3.5,<6
+smbprotocol>=1.15,<2
+cryptography>=44
