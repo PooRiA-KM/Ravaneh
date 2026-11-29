@@ -169,16 +169,28 @@ class RemoteDialog(QDialog):
 
 
 class PlanDialog(QDialog):
-    def __init__(self, parent, plan=None):
+    def __init__(self, parent, plan=None, channels=None):
         super().__init__(parent)
         self.setWindowTitle("ویرایش برنامه" if plan else "برنامهٔ پشتیبان جدید")
         self.resize(610, 510)
         plan = plan or {}
         self.sources = list(plan.get("sources", []))
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(12)
+        title = QLabel(self.windowTitle())
+        title.setObjectName("section")
+        layout.addWidget(title)
         form = QFormLayout()
         self.name = QLineEdit(plan.get("name", ""))
         self.name.setPlaceholderText("مثلاً اسناد مالی")
+        self.destination = QComboBox()
+        for ident, title in (channels or {}).items():
+            self.destination.addItem(f"{title}  ·  {ident}", ident)
+        if not self.destination.count():
+            self.destination.addItem("اولین کانالی که در تنظیمات ذخیره شود", None)
+        if plan.get("channel"):
+            self.destination.setCurrentIndex(self.destination.findData(plan["channel"]))
         self.mode = QComboBox()
         self.mode.addItems(["روزانه در ساعت مشخص", "تکرار در فاصلهٔ زمانی"])
         self.when = QStackedWidget()
@@ -190,21 +202,29 @@ class PlanDialog(QDialog):
             self.when.addWidget(w)
         self.mode.currentIndexChanged.connect(self.when.setCurrentIndex)
         self.mode.setCurrentIndex(int(plan.get("mode") == "interval"))
-        for label, w in [("نام برنامه", self.name), ("زمان‌بندی", self.mode), ("زمان اجرا", self.when)]:
+        for label, w in [("نام برنامه", self.name), ("کانال مقصد", self.destination),
+                         ("زمان‌بندی", self.mode), ("زمان اجرا", self.when)]:
             form.addRow(label, w)
         layout.addLayout(form)
-        layout.addWidget(QLabel("فایل‌های پشتیبان"))
+        self.source_count = QLabel()
+        self.source_count.setObjectName("section")
+        layout.addWidget(self.source_count)
         self.files = QListWidget()
         self.files.setLayoutDirection(LTR)
         self.files.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         layout.addWidget(self.files)
-        layout.addLayout(actions(button("فایل محلی یا شبکه", self.local), button("منبع راه دور", self.remote),
-                                 button("حذف انتخاب‌ها", self.remove)))
+        self.remove_files = button("حذف انتخاب‌ها", self.remove)
+        self.files.itemSelectionChanged.connect(lambda: self.remove_files.setEnabled(bool(self.files.selectedItems())))
+        layout.addLayout(actions(button("افزودن فایل محلی", self.local), button("افزودن منبع راه دور", self.remote),
+                                 self.remove_files))
         layout.addLayout(actions(button("ذخیره برنامه", self.save, True), button("انصراف", self.reject)))
         self.refresh()
 
     def refresh(self):
         self.files.clear()
+        self.remove_files.setEnabled(False)
+        count = str(len(self.sources)).translate(str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹"))
+        self.source_count.setText(f"فایل‌های انتخاب‌شده   ·   {count}")
         for s in self.sources:
             prefix = s["kind"] + " · " + s.get("host", "") + "  " if s["kind"] != "local" else ""
             self.files.addItem(prefix + s["path"])
@@ -233,7 +253,7 @@ class PlanDialog(QDialog):
         if not self.name.text().strip() or not self.sources:
             QMessageBox.warning(self, "اطلاعات ناقص", "نام برنامه و دست‌کم یک فایل را انتخاب کنید.")
             return
-        self.plan = dict(name=self.name.text().strip(), sources=self.sources,
+        self.plan = dict(name=self.name.text().strip(), sources=self.sources, channel=self.destination.currentData(),
                          mode="interval" if self.mode.currentIndex() else "daily",
                          minutes=self.minutes.value(), clock=self.clock.time().toString("HH:mm"))
         self.accept()

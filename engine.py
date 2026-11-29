@@ -1,4 +1,7 @@
 """Portable storage, source adapters and Telegram delivery for Ravaneh."""
+import base64
+import os
+from io import BytesIO
 import ftplib
 import json
 import re
@@ -8,13 +11,15 @@ import time
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta
 from pathlib import Path
-from tempfile import TemporaryFile
 from urllib.parse import quote, unquote, urlsplit
 
 import paramiko
 import requests
 import smbclient
-from cryptography.fernet import Fernet
+from smbprotocol.exceptions import SMBOSError
+from smbprotocol.header import NtStatus
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data"
@@ -33,23 +38,54 @@ def next_time(plan, now):
 
 
 class Store:
-    def __init__(self, directory=DATA):
+    @staticmethod
+    def initialized(directory=DATA):
+        path = directory / "ravaneh.sqlite"
+        if not path.exists():
+            return False
+        with closing(sqlite3.connect(path)) as db:
+            return bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='vault' AND type='table'").fetchone())
+
+    def __init__(self, directory, password):
         directory.mkdir(exist_ok=True)
-        key = directory / "vault.key"
-        if not key.exists():
-            with key.open("xb") as out:
-                out.write(Fernet.generate_key())
-        self.cipher = Fernet(key.read_bytes())
         self.path = directory / "ravaneh.sqlite"
+        old_key = directory / "vault.key"
         with self.db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, payload BLOB);
-                CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, payload BLOB, due REAL, enabled INTEGER);
-                CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, stamp REAL, plan TEXT,
-                    name TEXT, state TEXT, detail TEXT);
-                UPDATE history SET state='نامشخص', detail='برنامه پیش از ثبت نتیجه بسته شد.'
-                    WHERE state='در حال ارسال';
-            """)
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS vault(id INTEGER PRIMARY KEY, salt BLOB, proof BLOB)")
+            meta = db.execute("SELECT salt,proof FROM vault WHERE id=1").fetchone()
+            if not meta and len(password) < 12:
+                raise ValueError("برای ساخت خزانه حداقل ۱۲ نویسه وارد کنید.")
+            salt = meta[0] if meta else os.urandom(16)
+            kdf = Scrypt(salt=salt, length=32, n=2**17, r=8, p=1)
+            self.cipher = Fernet(base64.urlsafe_b64encode(kdf.derive(password.encode("utf-8"))))
+            if meta:
+                if self.cipher.decrypt(meta[1]) != b"ravaneh-v1":
+                    raise InvalidToken
+            else:
+                db.execute("CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, payload BLOB)")
+                db.execute("CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, payload BLOB, due REAL, enabled INTEGER)")
+                legacy = Fernet(old_key.read_bytes()) if old_key.is_file() else None
+                for table in ("settings", "plans"):
+                    for ident, blob in db.execute(f"SELECT id,payload FROM {table}"):
+                        if legacy is None:
+                            raise ValueError("برای ارتقای داده‌های قبلی فایل vault.key مورد نیاز است.")
+                        clear = legacy.decrypt(blob)
+                        db.execute(f"UPDATE {table} SET payload=? WHERE id=?", (self.cipher.encrypt(clear), ident))
+                db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, payload BLOB, pending INTEGER)")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").fetchone():
+                    for ident, *record in db.execute("SELECT id,stamp,plan,name,state,detail FROM history"):
+                        db.execute("INSERT INTO events VALUES(?,?,?)",
+                                   (ident, self.pack(record), record[3] == "در حال ارسال"))
+                    db.execute("DROP TABLE history")
+                db.execute("INSERT INTO vault VALUES(1,?,?)", (salt, self.cipher.encrypt(b"ravaneh-v1")))
+            for ident, blob in db.execute("SELECT id,payload FROM events WHERE pending=1"):
+                record = self.unpack(blob)
+                record[3:] = ["نامشخص", "برنامه پیش از ثبت نتیجه بسته شد."]
+                db.execute("UPDATE events SET payload=?,pending=0 WHERE id=?", (self.pack(record), ident))
+        # Only remove the obsolete key after the replacement data has committed.
+        old_key.unlink(missing_ok=True)
 
     @contextmanager
     def db(self):
@@ -65,7 +101,10 @@ class Store:
     def settings(self):
         with self.db() as db:
             row = db.execute("SELECT payload FROM settings WHERE id=1").fetchone()
-        return self.unpack(row[0]) if row else {}
+        cfg = self.unpack(row[0]) if row else {}
+        if cfg.get("channel") and "channels" not in cfg:
+            cfg["channels"] = {cfg["channel"]: cfg.get("title") or cfg["channel"]}
+        return cfg
 
     def save_settings(self, obj):
         with self.db() as db:
@@ -87,7 +126,7 @@ class Store:
 
     def history(self):
         with self.db() as db:
-            return list(db.execute("SELECT stamp,plan,name,state,detail FROM history ORDER BY id DESC LIMIT 500"))
+            return [self.unpack(blob) for blob, in db.execute("SELECT payload FROM events ORDER BY id DESC LIMIT 500")]
 
 
 def validate_settings(cfg):
@@ -186,6 +225,20 @@ def listing(s):
     return sorted(entries, key=lambda e: (not e[1], e[0].casefold()))
 
 
+def open_shared_source(path, options):
+    for attempt in range(3):
+        try:
+            return smbclient.open_file(path, "rb", share_access="r", **options)
+        except SMBOSError as exc:
+            if exc.ntstatus != NtStatus.STATUS_SHARING_VIOLATION:
+                raise
+            if attempt == 2:
+                raise ValueError("فایل در استفاده است و پس از سه تلاش برای خواندن باز نشد. "
+                                 "پس از آزاد شدن فایل دوباره ارسال کنید. برای پایگاه دادهٔ فعال، "
+                                 "خروجی پشتیبان برنامهٔ مبدأ را انتخاب کنید.") from exc
+            time.sleep(2 ** attempt)
+
+
 def fetch(s, out):
     def write(chunk):
         if out.tell() + len(chunk) > LIMIT:
@@ -215,7 +268,7 @@ def fetch(s, out):
                 with cli.open(s["path"], "rb") as src:
                     copy(src)
             else:
-                with smbclient.open_file(unc(s), "rb", **cli) as src:
+                with open_shared_source(unc(s), cli) as src:
                     copy(src)
     if not out.tell():
         raise ValueError("تلگرام فایل خالی را نمی‌پذیرد.")
@@ -235,17 +288,18 @@ def safe_error(exc, secrets=()):
 def deliver(store, plan, cfg):
     for src in plan["sources"]:
         name = filename(src)
+        record = [time.time(), plan["name"], name, "در حال ارسال", ""]
         with store.db() as db:
-            row = db.execute("INSERT INTO history(stamp,plan,name,state,detail) VALUES(?,?,?,?,?)",
-                             (time.time(), plan["name"], name, "در حال ارسال", "")).lastrowid
+            row = db.execute("INSERT INTO events(payload,pending) VALUES(?,1)", (store.pack(record),)).lastrowid
         try:
-            with TemporaryFile(dir=store.path.parent) as buffer:
+            with BytesIO() as buffer:
                 fetch(src, buffer)
-                message = telegram(cfg, "sendDocument", {"document": (name, buffer.read())})
+                message = telegram(cfg, "sendDocument", {"document": (name, buffer.getvalue())})
             state, detail = "ارسال شد", f"شماره پیام {message['message_id']}"
         except Exception as exc:
             state = "خطا"
             detail = safe_error(exc, [src.get("password"), cfg.get("token"), cfg.get("password")])
         with store.db() as db:
-            db.execute("UPDATE history SET state=?,detail=? WHERE id=?", (state, detail, row))
+            record[3:] = [state, detail]
+            db.execute("UPDATE events SET payload=?,pending=0 WHERE id=?", (store.pack(record), row))
 
